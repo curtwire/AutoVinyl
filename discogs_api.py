@@ -37,7 +37,7 @@ def test_connection():
         print("Successful connection to discogs")
     else:
         print(discogs_response.json)
-        sys.exit
+        sys.exit()
 
 # Function to return the user's library of records and store it in a SQLite database
 def get_library():

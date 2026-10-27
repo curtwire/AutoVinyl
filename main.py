@@ -1,6 +1,11 @@
+import os
 import sys
 
+from dotenv import load_dotenv
+
 import discogs_api
+
+load_dotenv()
 
 # Check discogs connection
 discogs_api.test_connection()
