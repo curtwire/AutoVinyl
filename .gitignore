@@ -1,5 +1,5 @@
 .env
+.venv/
 .claude
-__pycach__
-libray.db
+__pycache__/
 test.py
