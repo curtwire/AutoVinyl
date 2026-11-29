@@ -8,6 +8,8 @@
 PROVIDERS = {
     "getsongbpm": {"tier": 1, "trust": 1.0, "enabled": True, "rate_limit": 1.0, "api_key_env": "GETSONGBPM_API_KEY"},
     "deezer":     {"tier": 1, "trust": 0.9, "enabled": True, "rate_limit": 0.2, "api_key_env": None},
+    # Tier 2 so it can use the ISRC deezer found; tempo and key are Spotify-style audio features
+    "reccobeats": {"tier": 2, "trust": 0.8, "enabled": True, "rate_limit": 0.5, "api_key_env": None},
     # Only supplies a preview clip for audio analysis, so its trust is unused
     "itunes":     {"tier": 2, "trust": 0.5, "enabled": True, "rate_limit": 3.0, "api_key_env": None},
 }
