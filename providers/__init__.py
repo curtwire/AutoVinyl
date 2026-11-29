@@ -24,6 +24,7 @@ class Track:
     artist: str
     title: str
     duration: str | None
+    isrc: str | None = None         # filled in from an earlier tier's match, for sources that look up by ISRC
 
 @dataclass
 class Result:
@@ -32,6 +33,7 @@ class Result:
     bpm: float | None = None
     key: str | None = None          # Camelot notation
     preview_url: str | None = None
+    isrc: str | None = None
     confidence: float = 0.0         # 1.0 for a strict match, LOOSE_CONFIDENCE for a loose one
     raw: dict | None = None         # the matched search result, or the error
 

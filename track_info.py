@@ -147,6 +147,9 @@ def look_up(track, providers):
                 if result.outcome != "match":
                     continue
                 matches[provider.name] = result
+                # Later tiers can look the recording up by its ISRC; prefer one from a strict match
+                if result.isrc and (not track.isrc or result.confidence == 1.0):
+                    track.isrc = result.isrc
                 strict = result.confidence == 1.0
                 if result.bpm:
                     bpm_votes.append(Vote(provider.name, result.bpm, provider.trust * result.confidence, strict))

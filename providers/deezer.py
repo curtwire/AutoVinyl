@@ -36,5 +36,6 @@ class Deezer(Provider):
 
     def values(self, raw):
         # Deezer uses 0 for an unknown bpm
-        bpm = self.deezer_get(f"/track/{raw['id']}").get("bpm") or None
-        return {"bpm": bpm, "preview_url": raw.get("preview") or None}
+        details = self.deezer_get(f"/track/{raw['id']}")
+        return {"bpm": details.get("bpm") or None, "preview_url": raw.get("preview") or None,
+                "isrc": details.get("isrc") or None}
