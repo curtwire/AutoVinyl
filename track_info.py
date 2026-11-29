@@ -1,276 +1,241 @@
+# Fill bpm and key for the tracks table by cross-checking several sources (see config.py and providers/)
+
 # Import standard libraries
-import io
+import json
 import os
-import re
 import sqlite3
-import time
-import unicodedata
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime, timezone
 
 # Import third party libraries
 import av
-import librosa
-import numpy
 import requests
 from dotenv import load_dotenv
 
-# GetSongBPM is optional until a key is added to .env
+import audio_analysis
+import config
+from providers import HEADERS, REGISTRY, Track
+
 load_dotenv()
-GETSONGBPM_API_KEY = os.environ.get("GETSONGBPM_API_KEY")
 
-GETSONGBPM_URL = "https://api.getsong.co/search/"
-DEEZER_URL = "https://api.deezer.com"
-HEADERS = {"User-Agent": "AutoVinyl/0.1"}
+# Two bpms within this fraction of each other (after allowing for half and double time) count as agreeing.
+# librosa's estimates come in steps of about 6% around 130 bpm, so this covers half a step
+BPM_TOLERANCE = 0.03
 
-session = requests.Session()
+def bpm_close(a, b):
+    return abs(a - b) <= BPM_TOLERANCE * max(a, b)
 
-# KEY HELPERS
-# -----------
+# Statuses a re-run leaves alone; anything else (not yet looked up, or not found) is retried
+FINAL_STATUSES = ("matched", "low_confidence", "conflict")
 
-# Camelot number for each major key by pitch class (C=0 ... B=11); minor keys use their relative major
-CAMELOT_MAJOR = {0: 8, 1: 3, 2: 10, 3: 5, 4: 12, 5: 7, 6: 2, 7: 9, 8: 4, 9: 11, 10: 6, 11: 1}
-NOTES = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+# DATABASE
+# --------
 
-def camelot_from_pitch(pitch_class, minor):
-    if minor:
-        return f"{CAMELOT_MAJOR[(pitch_class + 3) % 12]}A"
-    return f"{CAMELOT_MAJOR[pitch_class]}B"
+def init_lookup_tables(connection):
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(tracks)")}
+    if "lookup_status" not in columns:
+        connection.execute("ALTER TABLE tracks ADD COLUMN lookup_status TEXT")
+    # Set by hand for tracks whose tempo drifts noticeably, like live-drummed 70s disco
+    if "high_variance" not in columns:
+        connection.execute("ALTER TABLE tracks ADD COLUMN high_variance INTEGER NOT NULL DEFAULT 0")
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS lookup_attempts (
+            attempt_id   INTEGER PRIMARY KEY,
+            track_id     INTEGER NOT NULL REFERENCES tracks (track_id),
+            source       TEXT NOT NULL,
+            query        TEXT,
+            pass         INTEGER NOT NULL,
+            outcome      TEXT NOT NULL,
+            bpm          REAL,
+            key          TEXT,
+            confidence   REAL,
+            raw          TEXT,
+            attempted_at TEXT NOT NULL
+        )
+    """)
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_attempts_track ON lookup_attempts (track_id)")
 
-# Turn a key name like "Em", "E minor", "F♯" or "Bb" into Camelot notation, or None if it can't be read
-def to_camelot(key_name):
-    if not key_name:
-        return None
-    key_name = key_name.strip().replace("♯", "#").replace("♭", "b")
-    match = re.fullmatch(r"([A-Ga-g])([#b]?)\s*(m|min|minor|maj|major)?", key_name)
-    if not match:
-        return None
-    note, accidental, mode = match.groups()
-    pitch_class = NOTES[note.upper()] + {"#": 1, "b": -1, "": 0}[accidental]
-    return camelot_from_pitch(pitch_class % 12, mode in ("m", "min", "minor"))
+# Values this app wrote itself may be replaced by a better cross-check; anything else was entered by hand
+def is_automatic(source):
+    return source is not None and (source in REGISTRY or source.removesuffix("-preview-estimate") in REGISTRY)
 
-# TRACK MATCHING
-# --------------
-
-# Version tags that don't change the recording's bpm or key
-NEUTRAL_VERSIONS = {"", "original", "original mix", "original version", "album version", "vinyl", "vinyl version"}
-
-# Lowercase, strip accents and punctuation so "Diamantè" == "diamante" and "&" == "and"
-def normalise(text):
-    text = unicodedata.normalize("NFKD", text)
-    text = "".join(c for c in text if not unicodedata.combining(c)).lower().replace("&", " and ")
-    return " ".join(re.sub(r"[^a-z0-9]+", " ", text).split())
-
-# Drop discogs' disambiguation suffix, e.g. "Trudge (3)" -> "Trudge"
-def clean_artist(name):
-    return re.sub(r"\s*\(\d+\)$", "", name.strip())
-
-# Split a title into its base and version, e.g. "Revenue (Untold Remix)" -> ("revenue", "untold mix")
-def split_title(title):
-    versions = re.findall(r"[\(\[]([^\)\]]*)[\)\]]", title)
-    base = re.sub(r"[\(\[][^\)\]]*[\)\]]", " ", title)
-    if " - " in base:
-        base, extra = base.split(" - ", 1)
-        versions.append(extra)
-    version_words = []
-    for version in map(normalise, versions):
-        # Featured artists aren't a different version
-        if version.startswith(("feat ", "ft ", "featuring ")):
+# The enabled sources from config.py, sorted by tier
+def build_providers():
+    providers = []
+    for name, settings in config.PROVIDERS.items():
+        if not settings["enabled"]:
             continue
-        # Shops disagree on "Remix" vs "Mix", and remasters keep the same bpm and key
-        version = re.sub(r"\bremix\b", "mix", version)
-        version = re.sub(r"\b(19|20)\d\d\b|\bremaster(ed)?\b|\bdigital\b", " ", version)
-        version_words.append(" ".join(version.split()))
-    version = " ".join(v for v in version_words if v)
-    return normalise(base), "" if version in NEUTRAL_VERSIONS else version
+        api_key = os.environ.get(settings["api_key_env"]) if settings["api_key_env"] else None
+        if settings["api_key_env"] and not api_key:
+            print(f"{settings['api_key_env']} not set in .env, skipping {name}")
+            continue
+        providers.append(REGISTRY[name](settings["tier"], settings["trust"], settings["rate_limit"], api_key))
+    return sorted(providers, key=lambda provider: provider.tier)
 
-def split_artists(artists):
-    return {normalise(clean_artist(a)) for a in re.split(r",|&|/|\bfeat\.?|\bft\.?", artists) if a.strip()}
+# CROSS-REFERENCING
+# -----------------
 
-# "6:40" -> 400 seconds
-def duration_seconds(duration):
-    seconds = 0
-    for part in duration.strip().split(":"):
-        seconds = seconds * 60 + int(part)
-    return seconds
+@dataclass
+class Vote:
+    source: str
+    value: float | str
+    weight: float
+    strict: bool    # came from a strict-pass match
 
-# The single place a search result is accepted: same base title, same version (so remixes don't get mixed up),
-# an overlapping artist, and a close duration when both sides have one
-def is_same_track(artist, title, duration, cand_artist, cand_title, cand_seconds=None):
-    if split_title(title) != split_title(cand_title):
+def bpm_agrees(a, b):
+    return any(bpm_close(a, b * factor) for factor in (0.5, 1, 2))
+
+def key_agrees(a, b):
+    return a == b
+
+# Weigh the votes for one field, returning (value, source, confidence). The value comes from the most trusted
+# source in the largest agreeing group. Confidence is "high" when two or more sources agree and at least one of
+# them is a strict match, "low" when nothing disagrees but that bar isn't met, and "conflict" when sources disagree
+def decide(votes, agrees):
+    if not votes:
+        return None, None, None
+    groups = [[other for other in votes if agrees(vote.value, other.value)] for vote in votes]
+    best = max(groups, key=lambda group: sum(vote.weight for vote in group))
+    top = max(best, key=lambda vote: vote.weight)
+    if len(best) >= 2 and any(vote.strict for vote in best):
+        confidence = "high"
+    elif len(best) == len(votes):
+        confidence = "low"
+    else:
+        confidence = "conflict"
+    return top.value, top.source, confidence
+
+def track_status(bpm_confidence, key_confidence):
+    if "conflict" in (bpm_confidence, key_confidence):
+        return "conflict"
+    if bpm_confidence is None and key_confidence is None:
+        return "not_found"
+    if bpm_confidence == key_confidence == "high":
+        return "matched"
+    return "low_confidence"
+
+# LOOKUP
+# ------
+
+# Run the passes for one track, stopping as soon as bpm and key are both agreed by two sources:
+#   pass 1 strict match, tier by tier; pass 2 loose match for sources that missed; pass 3 audio analysis.
+# Returns the bpm and key decisions and every attempt made, as (source, pass, Result or Analysis, query)
+def look_up(track, providers):
+    attempts, matches, bpm_votes, key_votes = [], {}, [], []
+
+    def settled():
+        return (decide(bpm_votes, bpm_agrees)[2] == "high", decide(key_votes, key_agrees)[2] == "high")
+
+    def needed(provider):
+        bpm_settled, key_settled = settled()
+        wants = {"bpm"} if not bpm_settled else set()
+        wants |= {"key"} if not key_settled else set()
+        if wants and config.AUDIO_ANALYSIS["enabled"] and not any(r.preview_url for r in matches.values()):
+            wants.add("preview")
+        return provider.name not in matches and provider.gives & wants
+
+    for pass_number, loose in ((1, False), (2, True)):
+        for tier in sorted({provider.tier for provider in providers}):
+            batch = [p for p in providers if p.tier == tier and needed(p)]
+            if not batch:
+                continue
+            with ThreadPoolExecutor(max_workers=len(batch)) as pool:
+                results = list(pool.map(lambda provider: provider.lookup(track, loose), batch))
+            for provider, result in zip(batch, results):
+                attempts.append((provider.name, pass_number, result, result.query))
+                if result.outcome != "match":
+                    continue
+                matches[provider.name] = result
+                strict = result.confidence == 1.0
+                if result.bpm:
+                    bpm_votes.append(Vote(provider.name, result.bpm, provider.trust * result.confidence, strict))
+                if result.key:
+                    key_votes.append(Vote(provider.name, result.key, provider.trust * result.confidence, strict))
+
+    # Pass 3: analyse a preview, preferring one from a strict match and a trusted source
+    if config.AUDIO_ANALYSIS["enabled"] and settled() != (True, True):
+        trust = {provider.name: provider.trust for provider in providers}
+        previews = sorted(((r.confidence, trust[name], name, r.preview_url) for name, r in matches.items() if r.preview_url),
+                          reverse=True)
+        if previews:
+            match_confidence, _, name, preview_url = previews[0]
+            source = f"{name}-preview-estimate"
+            try:
+                response = requests.get(preview_url, headers=HEADERS, timeout=20)
+                response.raise_for_status()
+                analysis = audio_analysis.analyse(response.content)
+            except (requests.RequestException, av.FFmpegError, ValueError) as error:
+                attempts.append((source, 3, {"error": str(error)}, preview_url))
+            else:
+                attempts.append((source, 3, analysis, preview_url))
+                weight, strict = config.AUDIO_ANALYSIS["trust"] * match_confidence, match_confidence == 1.0
+                if analysis.bpm:
+                    bpm_votes.append(Vote(source, analysis.bpm, weight, strict))
+                key_votes.append(Vote(source, analysis.key, weight * analysis.confidence, strict))
+
+    return decide(bpm_votes, bpm_agrees), decide(key_votes, key_agrees), attempts
+
+def log_attempts(connection, track_id, attempts):
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    rows = []
+    for source, pass_number, result, query in attempts:
+        if isinstance(result, audio_analysis.Analysis):
+            rows.append((track_id, source, query, pass_number, "match", result.bpm, result.key, result.confidence,
+                         json.dumps({"sample_seconds": result.seconds}), now))
+        elif isinstance(result, dict):
+            rows.append((track_id, source, query, pass_number, "error", None, None, None, json.dumps(result), now))
+        else:
+            rows.append((track_id, source, query, pass_number, result.outcome, result.bpm, result.key,
+                         result.confidence or None, json.dumps(result.raw) if result.raw else None, now))
+    connection.executemany("""
+        INSERT INTO lookup_attempts (track_id, source, query, pass, outcome, bpm, key, confidence, raw, attempted_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, rows)
+
+# Fill an empty field with any decision; replace a value this app wrote earlier only with a different,
+# high-confidence one; never touch a hand-entered value
+def should_write(stored, stored_source, value, confidence, same):
+    if value is None:
         return False
-    # Artists match if any name is shared, or all the words of one are in the other
-    # (discogs' "Joy Overmono" vs a shop's "Joy Orbison & Overmono")
-    artist_words, cand_words = set(normalise(clean_artist(artist)).split()), set(normalise(cand_artist).split())
-    if not (split_artists(artist) & split_artists(cand_artist)
-            or artist_words <= cand_words or cand_words <= artist_words):
-        return False
-    if duration and cand_seconds:
-        try:
-            if abs(duration_seconds(duration) - cand_seconds) > 10:
-                return False
-        except ValueError:
-            pass
-    return True
-
-# SOURCES
-# -------
-
-# Look a track up on GetSongBPM, returning (bpm, camelot key) for the first result that is the same track
-def getsongbpm_lookup(artist, title, duration):
-    base_title = re.sub(r"[\(\[][^\)\]]*[\)\]]", " ", title).split(" - ")[0].strip()
-    first_artist = clean_artist(artist.split(",")[0])
-    response = session.get(GETSONGBPM_URL, headers=HEADERS, params={
-        "api_key": GETSONGBPM_API_KEY,
-        "type": "both",
-        "lookup": f"song:{base_title} artist:{first_artist}",
-    })
-    if response.status_code != 200:
-        print(f"GetSongBPM failed with {response.status_code}")
-        return None, None
-    results = response.json().get("search")
-    # A miss comes back as {"error": "no result"} rather than a list
-    if not isinstance(results, list):
-        return None, None
-    for result in results:
-        if is_same_track(artist, title, duration, result.get("artist", {}).get("name", ""), result.get("title", "")):
-            tempo = result.get("tempo")
-            return (float(tempo) if tempo else None), to_camelot(result.get("key_of"))
-    return None, None
-
-def deezer_get(path, params=None):
-    response = session.get(f"{DEEZER_URL}{path}", headers=HEADERS, params=params)
-    data = response.json()
-    # Back off once if we hit deezer's quota (50 requests / 5 seconds)
-    if isinstance(data.get("error"), dict) and data["error"].get("code") == 4:
-        time.sleep(5)
-        data = session.get(f"{DEEZER_URL}{path}", headers=HEADERS, params=params).json()
-    return data
-
-# Look a track up on Deezer, returning (bpm, preview mp3 url) for the first result that is the same track
-def deezer_lookup(artist, title, duration):
-    base_title = re.sub(r"[\(\[][^\)\]]*[\)\]]", " ", title).split(" - ")[0].strip()
-    first_artist = clean_artist(artist.split(",")[0])
-    # Deezer's artist:"" track:"" syntax currently returns nothing, so use a plain search and let is_same_track filter
-    results = deezer_get("/search", {"q": f"{first_artist} {base_title}", "limit": 25}).get("data", [])
-    for result in results:
-        # Deezer sometimes keeps the version in a separate field
-        cand_title = result["title"]
-        if result.get("title_version") and result["title_version"] not in cand_title:
-            cand_title += " " + result["title_version"]
-        if is_same_track(artist, title, duration, result["artist"]["name"], cand_title, result.get("duration")):
-            # Deezer uses 0 for an unknown bpm
-            bpm = deezer_get(f"/track/{result['id']}").get("bpm") or None
-            return bpm, result.get("preview") or None
-    return None, None
-
-# Look a track up on iTunes, returning a preview mp3 url for the first result that is the same track.
-# iTunes has no bpm, but its catalogue fills a lot of deezer's gaps
-def itunes_preview(artist, title, duration):
-    base_title = re.sub(r"[\(\[][^\)\]]*[\)\]]", " ", title).split(" - ")[0].strip()
-    first_artist = clean_artist(artist.split(",")[0])
-    response = session.get("https://itunes.apple.com/search", headers=HEADERS,
-                           params={"term": f"{first_artist} {base_title}", "entity": "song", "limit": 25})
-    # iTunes allows roughly 20 requests a minute
-    time.sleep(3)
-    if response.status_code != 200:
-        print(f"iTunes failed with {response.status_code}")
-        return None
-    for result in response.json().get("results", []):
-        seconds = result["trackTimeMillis"] / 1000 if result.get("trackTimeMillis") else None
-        if is_same_track(artist, title, duration, result.get("artistName", ""), result.get("trackName", ""), seconds):
-            return result.get("previewUrl") or None
-    return None
-
-# Krumhansl-Schmuckler key profiles, starting from the tonic
-MAJOR_PROFILE = numpy.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])
-MINOR_PROFILE = numpy.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17])
-
-# Download a preview (deezer mp3 or iTunes m4a) and decode it with PyAV, returning (audio, sample rate) or None
-def load_preview(preview_url):
-    response = session.get(preview_url, headers=HEADERS)
-    if response.status_code != 200:
-        return None
-    resampler = av.AudioResampler(format="flt", layout="mono", rate=22050)
-    with av.open(io.BytesIO(response.content)) as container:
-        chunks = [frame.to_ndarray().ravel()
-                  for decoded in container.decode(audio=0)
-                  for frame in resampler.resample(decoded)]
-    return numpy.concatenate(chunks), 22050
-
-# Beat trackers often land on half or double time, so fold estimates into this range (covers house to drum & bass)
-BPM_RANGE = (90, 180)
-
-# Estimate the tempo of a preview, folded into BPM_RANGE
-def estimate_bpm(audio, sample_rate):
-    bpm = float(librosa.feature.tempo(y=audio, sr=sample_rate)[0])
-    if bpm <= 0:
-        return None
-    while bpm < BPM_RANGE[0]:
-        bpm *= 2
-    while bpm >= BPM_RANGE[1]:
-        bpm /= 2
-    return round(bpm, 1)
-
-# Estimate the key of a preview by matching its average chroma against each key profile
-def estimate_key(audio, sample_rate):
-    chroma = librosa.feature.chroma_cqt(y=audio, sr=sample_rate).mean(axis=1)
-    scores = [
-        (numpy.corrcoef(numpy.roll(profile, tonic), chroma)[0, 1], tonic, minor)
-        for tonic in range(12)
-        for profile, minor in ((MAJOR_PROFILE, False), (MINOR_PROFILE, True))
-    ]
-    _, tonic, minor = max(scores)
-    return camelot_from_pitch(tonic, minor)
+    if stored is None:
+        return True
+    return is_automatic(stored_source) and confidence == "high" and not same(stored, value)
 
 # MAIN PASS
 # ---------
 
-# Fill in missing bpm and key for every track, never overwriting values already stored. Safe to stop and re-run
+# Look up every track that has no final status yet. Safe to stop and re-run
 def fill_bpm_key():
-    if not GETSONGBPM_API_KEY:
-        print("GETSONGBPM_API_KEY not set in .env, skipping GetSongBPM")
+    providers = build_providers()
     with sqlite3.connect("library.db") as connection:
-        tracks = connection.execute("""
-            SELECT track_id, artist, title, duration, bpm, key FROM tracks
-            WHERE (bpm IS NULL OR key IS NULL) AND artist IS NOT NULL AND title IS NOT NULL
-        """).fetchall()
+        init_lookup_tables(connection)
+        tracks = connection.execute(f"""
+            SELECT track_id, artist, title, duration, bpm, bpm_source, key, key_source FROM tracks
+            WHERE (lookup_status IS NULL OR lookup_status NOT IN ({",".join("?" * len(FINAL_STATUSES))}))
+              AND artist IS NOT NULL AND title IS NOT NULL
+        """, FINAL_STATUSES).fetchall()
         print(f"Looking up bpm/key for {len(tracks)} tracks")
 
-        for number, (track_id, artist, title, duration, bpm, key) in enumerate(tracks, start=1):
-            bpm_source = key_source = None
-            try:
-                if GETSONGBPM_API_KEY:
-                    found_bpm, found_key = getsongbpm_lookup(artist, title, duration)
-                    if bpm is None and found_bpm:
-                        bpm, bpm_source = found_bpm, "getsongbpm"
-                    if key is None and found_key:
-                        key, key_source = found_key, "getsongbpm"
-                if bpm is None or key is None:
-                    found_bpm, preview_url = deezer_lookup(artist, title, duration)
-                    preview_source = "deezer"
-                    if bpm is None and found_bpm:
-                        bpm, bpm_source = found_bpm, "deezer"
-                    # Fall back to iTunes for a preview when deezer has none
-                    if (bpm is None or key is None) and not preview_url:
-                        preview_url, preview_source = itunes_preview(artist, title, duration), "itunes"
-                    preview = load_preview(preview_url) if (bpm is None or key is None) and preview_url else None
-                    if preview:
-                        if key is None:
-                            key, key_source = estimate_key(*preview), f"{preview_source}-preview-estimate"
-                        if bpm is None:
-                            found_bpm = estimate_bpm(*preview)
-                            if found_bpm:
-                                bpm, bpm_source = found_bpm, f"{preview_source}-preview-estimate"
-            except (requests.RequestException, av.FFmpegError, ValueError) as error:
-                print(f"[{number}/{len(tracks)}] {artist} - {title}: failed ({error})")
+        for number, (track_id, artist, title, duration, bpm, bpm_source, key, key_source) in enumerate(tracks, start=1):
+            # Nothing can change a track whose bpm and key were both entered by hand
+            if bpm is not None and key is not None and not is_automatic(bpm_source) and not is_automatic(key_source):
                 continue
+            track = Track(track_id, artist, title, duration)
+            (new_bpm, new_bpm_source, bpm_confidence), (new_key, new_key_source, key_confidence), attempts = \
+                look_up(track, providers)
 
-            # Only write the fields found in this pass, and only where they are still empty
-            if bpm_source:
-                connection.execute("UPDATE tracks SET bpm = ?, bpm_source = ? WHERE track_id = ? AND bpm IS NULL",
-                                   (bpm, bpm_source, track_id))
-            if key_source:
-                connection.execute("UPDATE tracks SET key = ?, key_source = ? WHERE track_id = ? AND key IS NULL",
-                                   (key, key_source, track_id))
+            log_attempts(connection, track_id, attempts)
+            if should_write(bpm, bpm_source, new_bpm, bpm_confidence, bpm_close):
+                connection.execute("UPDATE tracks SET bpm = ?, bpm_source = ? WHERE track_id = ?",
+                                   (new_bpm, new_bpm_source, track_id))
+                bpm = new_bpm
+            if should_write(key, key_source, new_key, key_confidence, key_agrees):
+                connection.execute("UPDATE tracks SET key = ?, key_source = ? WHERE track_id = ?",
+                                   (new_key, new_key_source, track_id))
+                key = new_key
+            status = track_status(bpm_confidence, key_confidence)
+            connection.execute("UPDATE tracks SET lookup_status = ? WHERE track_id = ?", (status, track_id))
             connection.commit()
-            print(f"[{number}/{len(tracks)}] {artist} - {title}: bpm {bpm}, key {key}")
-            time.sleep(1)
+            print(f"[{number}/{len(tracks)}] {artist} - {title}: "
+                  f"bpm {bpm} ({bpm_confidence or 'none'}), key {key} ({key_confidence or 'none'}) -> {status}")
